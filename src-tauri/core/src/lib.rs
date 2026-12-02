@@ -9,6 +9,7 @@
 //! - `smart`:     Smart Copy (bitmap NTFS / partclone / hdiutil).
 //! - `vss`:       snapshots VSS (Windows) para cópia a quente.
 //! - `privilege`: elevação via pkexec (Linux).
+//! - `privileged`: regras do helper quando roda como root.
 //! - `exec`:      roteia cada operação (local × helper elevado).
 //! - `progress`:  telemetria e cancelamento.
 //!
@@ -22,6 +23,7 @@ pub mod image;
 pub mod io;
 pub mod prepare;
 pub mod privilege;
+pub mod privileged;
 pub mod progress;
 pub mod safety;
 pub mod smart;

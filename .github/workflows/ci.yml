@@ -7,19 +7,30 @@ name: CI
 # - app:   aplicação Tauri completa (frontend + backend) nos três SOs.
 # - linux-package: gera o .deb e confere que o helper privilegiado e a
 #          policy do Polkit estão dentro do pacote.
+# - audit: toda segunda-feira (ou sob demanda), procura vulnerabilidades
+#          conhecidas nas dependências Rust e npm. Uma execução vermelha aqui
+#          gera e-mail do GitHub para o dono do repositório.
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 6 * * 1" # segunda-feira, 06:17 UTC
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   core:
     name: Motor (${{ matrix.os }})
+    # O agendamento semanal roda só a auditoria.
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -66,8 +77,47 @@ jobs:
           cargo build -p cloneforge-helper
           python ../scripts/e2e_helper.py target/debug/cloneforge-helper
 
+      # O helper roda como root via pkexec; essa parte só é exercitada com
+      # root de verdade (o runner tem sudo sem senha). PKEXEC_UID simula o
+      # pkexec: o helper tem de recusar arquivos comuns como origem/destino e
+      # abrir os arquivos de imagem com a identidade de quem chamou.
+      - name: Helper como root (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          bin=$(cargo test -p cloneforge-core --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .target.name == "cloneforge_core") | .executable' \
+            | head -1)
+          sudo "$bin" privileged --nocapture
+
+          H=target/debug/cloneforge-helper
+          uid=$(id -u)
+          root_job() { echo "$1" | sudo PKEXEC_UID="$uid" "$H" run | tail -1; }
+          expect_blocked() {
+            out=$(root_job "$1" || true)
+            echo "$out"
+            echo "$out" | grep -q '"ok":false'
+            echo "$out" | grep -q "$2"
+          }
+          # ler/gravar arquivos do sistema como root: recusado
+          expect_blocked '{"job":"clone","request":{"source":"/etc/shadow","target":"/tmp/cf-root-a","verify":false}}' BLOQUEADO
+          expect_blocked '{"job":"create_image","request":{"source":"/etc/shadow","output":"/tmp/cf-root-b.cfimg"}}' BLOQUEADO
+          test ! -e /tmp/cf-root-a && test ! -e /tmp/cf-root-b.cfimg
+
+          # restore: imagem do usuário para arquivo comum → recusado
+          head -c 3000000 /dev/urandom > /tmp/cf-src.bin
+          echo '{"job":"create_image","request":{"source":"/tmp/cf-src.bin","output":"/tmp/cf-img.cfimg"}}' | "$H" run | tail -1
+          test "$(stat -c %a /tmp/cf-img.cfimg)" = 600
+          expect_blocked '{"job":"restore","request":{"image":"/tmp/cf-img.cfimg","target":"/tmp/cf-root-c","verify":true}}' BLOQUEADO
+          test ! -e /tmp/cf-root-c
+
+          # imagem que só root lê: o helper a abre como o usuário → acesso negado
+          sudo install -m 600 -o root /tmp/cf-img.cfimg /root/cf-img.cfimg
+          expect_blocked '{"job":"restore","request":{"image":"/root/cf-img.cfimg","target":"/dev/sdz","verify":true}}' 'acesso negado'
+
   app:
     name: App Tauri (${{ matrix.os }})
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -125,6 +175,7 @@ jobs:
 
   linux-package:
     name: Pacote .deb (helper + Polkit)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-22.04
 
     steps:
@@ -174,3 +225,35 @@ jobs:
           grep -q 'usr/bin/cloneforge-helper$' contents.txt
           grep -q 'usr/share/polkit-1/actions/com.cloneforge.helper.policy$' contents.txt
           dpkg -I "$deb" | grep -i -E 'depends|recommends'
+
+  audit:
+    name: Auditoria de dependências
+    # Semanal e sob demanda. Em PR não roda: um alerta novo numa dependência
+    # não deve bloquear uma mudança que não mexeu nela.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Instalar cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: cargo audit (Rust)
+        working-directory: src-tauri
+        run: cargo audit
+
+      # Só dependências que vão para o app (as de build não chegam ao usuário).
+      - name: npm audit (interface)
+        if: success() || failure()
+        run: npm audit --omit=dev --audit-level=moderate

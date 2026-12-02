@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Reportar uma vulnerabilidade de segurança
+    url: https://github.com/hugokaique/clonagemsistemas/security/advisories/new
+    about: Vulnerabilidades são relatadas de forma privada, nunca em issues públicas (ver SECURITY.md).

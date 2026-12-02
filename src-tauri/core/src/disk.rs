@@ -233,17 +233,41 @@ async fn list_impl() -> Result<Vec<DiskInfo>, String> {
             run("lsblk", &["--json", "--bytes", "--output", &legacy]).await?
         }
     };
-    // Dispositivo que hospeda a raiz "/" — pode ser partição, LV ou mapper
-    let root_src = run("findmnt", &["-n", "-o", "SOURCE", "/"])
+    // Dispositivo e filesystem da raiz "/" — pode ser partição, LV, mapper,
+    // um dataset ZFS ou o overlay de um sistema live. FAIL-CLOSED: sem saber
+    // onde está a raiz não há como proteger o disco do sistema.
+    let root = run("findmnt", &["-n", "-o", "SOURCE,FSTYPE", "/"])
         .await
-        .unwrap_or_default();
-    parse_lsblk(&json, &root_src)
+        .map_err(|e| format!("não foi possível identificar o dispositivo da raiz `/`: {e}"))?;
+    let mut cols = root.split_whitespace();
+    let root_src = cols.next().unwrap_or_default();
+    let root_fstype = cols.next().unwrap_or_default();
+    if root_src.is_empty() {
+        return Err("findmnt não informou o dispositivo da raiz `/`".into());
+    }
+    parse_lsblk(&json, root_src, root_fstype)
 }
 
-/// Pontos de montagem cuja presença marca o disco como "do sistema".
+/// Pontos de montagem cuja presença marca o disco como "do sistema": o SO em
+/// execução, os dados do usuário logado, swap ativo e a mídia de boot de um
+/// sistema live (o pendrive do técnico — apagá-lo derruba o sistema).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn is_system_mount(mp: &str) -> bool {
-    matches!(mp, "/" | "/boot" | "/boot/efi" | "/efi" | "/usr" | "/var" | "[SWAP]")
+    matches!(
+        mp,
+        "/" | "/boot"
+            | "/boot/efi"
+            | "/efi"
+            | "/usr"
+            | "/var"
+            | "/home"
+            | "[SWAP]"
+            | "/cdrom"
+            | "/run/live/medium"
+            | "/lib/live/mount/medium"
+            | "/run/initramfs/live"
+            | "/run/archiso/bootmnt"
+    )
 }
 
 /// lsblk antigo serializa números como string ("500107862016").
@@ -283,11 +307,18 @@ fn lsblk_mountpoints(node: &serde_json::Value) -> Vec<String> {
 fn lsblk_walk(
     node: &serde_json::Value,
     root_src: &str,
+    root_is_zfs: bool,
     mounts: &mut Vec<MountInfo>,
     is_system: &mut bool,
 ) {
     let path = node["path"].as_str().unwrap_or_default();
     if !root_src.is_empty() && path == root_src {
+        *is_system = true;
+    }
+    // Raiz em ZFS: a origem é um dataset (`rpool/ROOT/ubuntu`), não um
+    // dispositivo, e o pool não aparece como montagem no lsblk. Por segurança,
+    // todo disco membro de um pool ZFS é tratado como disco do sistema.
+    if root_is_zfs && node["fstype"].as_str() == Some("zfs_member") {
         *is_system = true;
     }
     for mp in lsblk_mountpoints(node) {
@@ -297,12 +328,17 @@ fn lsblk_walk(
         mounts.push(MountInfo { device: path.to_string(), mount_point: mp });
     }
     for child in node["children"].as_array().into_iter().flatten() {
-        lsblk_walk(child, root_src, mounts, is_system);
+        lsblk_walk(child, root_src, root_is_zfs, mounts, is_system);
     }
 }
 
+/// `root_src`/`root_fstype` = colunas SOURCE e FSTYPE do `findmnt /`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn parse_lsblk(json: &str, root_src: &str) -> Result<Vec<DiskInfo>, String> {
+pub(crate) fn parse_lsblk(
+    json: &str,
+    root_src: &str,
+    root_fstype: &str,
+) -> Result<Vec<DiskInfo>, String> {
     let v: serde_json::Value = serde_json::from_str(json)
         .map_err(|e| format!("resposta do lsblk não é JSON válido: {e}"))?;
     let devices = v["blockdevices"]
@@ -310,6 +346,7 @@ pub(crate) fn parse_lsblk(json: &str, root_src: &str) -> Result<Vec<DiskInfo>, S
         .ok_or("resposta do lsblk sem `blockdevices`")?;
     // `findmnt` em btrfs devolve "/dev/sda2[/@]"
     let root_src = root_src.trim().split('[').next().unwrap_or_default();
+    let root_is_zfs = root_fstype.trim() == "zfs";
 
     let mut disks = Vec::new();
     for d in devices {
@@ -332,7 +369,7 @@ pub(crate) fn parse_lsblk(json: &str, root_src: &str) -> Result<Vec<DiskInfo>, S
 
         let mut mounts = Vec::new();
         let mut is_system = false;
-        lsblk_walk(d, root_src, &mut mounts, &mut is_system);
+        lsblk_walk(d, root_src, root_is_zfs, &mut mounts, &mut is_system);
 
         let partitions = d["children"]
             .as_array()
@@ -364,6 +401,19 @@ pub(crate) fn parse_lsblk(json: &str, root_src: &str) -> Result<Vec<DiskInfo>, S
             partitions,
             mounts,
         });
+    }
+
+    // FAIL-CLOSED: a raiz está num dispositivo de bloco, mas nenhum disco foi
+    // associado a ela — a detecção falhou, e devolver a lista assim liberaria
+    // o disco do sistema como destino. (Raiz em overlay/tmpfs/rede, ou em
+    // loop/ramdisk de sistema live, legitimamente não tem disco próprio.)
+    let root_on_disk = root_src.starts_with("/dev/")
+        && !root_src.starts_with("/dev/loop")
+        && !root_src.starts_with("/dev/ram");
+    if root_on_disk && !disks.iter().any(|d| d.is_system) {
+        return Err(format!(
+            "não foi possível associar a raiz `{root_src}` a nenhum disco — sem saber qual é o disco do sistema, a lista não é confiável"
+        ));
     }
     Ok(disks)
 }
@@ -671,7 +721,7 @@ mod tests {
 
     #[test]
     fn linux_parse_e_disco_do_sistema() {
-        let disks = parse_lsblk(LSBLK_JSON, "/dev/mapper/vg-root\n").unwrap();
+        let disks = parse_lsblk(LSBLK_JSON, "/dev/mapper/vg-root\n", "ext4\n").unwrap();
         let ids: Vec<&str> = disks.iter().map(|d| d.id.as_str()).collect();
         assert_eq!(ids, ["sda", "nvme0n1", "sdb"]); // sdc (0 B), zram0 e sr0 ficam de fora
 
@@ -700,22 +750,75 @@ mod tests {
         // btrfs devolve o subvolume entre colchetes.
         let json = r#"{"blockdevices":[{"name":"vda","path":"/dev/vda","size":"10737418240","type":"disk","rm":"0","ro":"0",
           "children":[{"name":"vda2","path":"/dev/vda2","size":"10000000000","type":"part"}]}]}"#;
-        let disks = parse_lsblk(json, "/dev/vda2[/@]").unwrap();
+        let disks = parse_lsblk(json, "/dev/vda2[/@]", "btrfs").unwrap();
         assert!(disks[0].is_system);
         assert_eq!(disks[0].size_bytes, 10737418240); // número como string (lsblk antigo)
         assert!(!disks[0].is_removable);
-        assert!(!parse_lsblk(json, "/dev/outro").unwrap()[0].is_system);
+    }
+
+    #[test]
+    fn linux_raiz_em_dispositivo_sem_disco_associado_e_erro() {
+        // FAIL-CLOSED: a raiz está num dispositivo, mas nenhum disco bate com
+        // ela — devolver a lista liberaria o disco do sistema como destino.
+        let json = r#"{"blockdevices":[{"name":"vda","path":"/dev/vda","size":"10737418240","type":"disk","rm":"0",
+          "children":[{"name":"vda2","path":"/dev/vda2","size":"10000000000","type":"part"}]}]}"#;
+        let err = parse_lsblk(json, "/dev/outro", "ext4").unwrap_err();
+        assert!(err.contains("/dev/outro"), "{err}");
+        // Raiz sem disco próprio (live em RAM, loop, rede, container): a lista vale.
+        for (src, fs) in [("overlay", "overlay"), ("tmpfs", "tmpfs"), ("/dev/loop0", "squashfs"), ("10.0.0.1:/srv/root", "nfs")] {
+            let disks = parse_lsblk(json, src, fs).unwrap();
+            assert!(!disks[0].is_system, "{src}");
+        }
     }
 
     #[test]
     fn linux_coluna_legada_e_swap() {
         let json = r#"{"blockdevices":[{"name":"sdd","path":"/dev/sdd","size":1000,"type":"disk","rm":"1",
           "children":[{"name":"sdd1","path":"/dev/sdd1","size":500,"type":"part","mountpoint":"[SWAP]"}]}]}"#;
-        let disks = parse_lsblk(json, "").unwrap();
+        let disks = parse_lsblk(json, "overlay", "overlay").unwrap();
         assert!(disks[0].is_system, "swap ativo não pode ser sobrescrito");
         assert!(disks[0].is_removable);
-        assert!(parse_lsblk("{}", "").is_err());
-        assert!(parse_lsblk("lixo", "").is_err());
+        assert!(parse_lsblk("{}", "overlay", "overlay").is_err());
+        assert!(parse_lsblk("lixo", "overlay", "overlay").is_err());
+    }
+
+    #[test]
+    fn linux_sistema_live_protege_o_pendrive_de_boot() {
+        // Ubuntu live: a raiz é um overlay; o pendrive de boot aparece em /cdrom.
+        let json = r#"{"blockdevices":[
+          {"name":"sdb","path":"/dev/sdb","size":8000000000,"type":"disk","rm":true,"tran":"usb",
+           "children":[{"name":"sdb1","path":"/dev/sdb1","size":7900000000,"type":"part","mountpoints":["/cdrom"],"fstype":"iso9660"}]},
+          {"name":"sdc","path":"/dev/sdc","size":8000000000,"type":"disk","rm":true,"tran":"usb",
+           "children":[{"name":"sdc1","path":"/dev/sdc1","size":7900000000,"type":"part","mountpoints":["/run/live/medium"],"fstype":"vfat"}]},
+          {"name":"sdd","path":"/dev/sdd","size":8000000000,"type":"disk","rm":true,"tran":"usb"}]}"#;
+        let disks = parse_lsblk(json, "/cow", "overlay").unwrap();
+        assert!(disks[0].is_system, "/cdrom = mídia de boot do live");
+        assert!(disks[1].is_system, "/run/live/medium = mídia de boot do live (Debian)");
+        assert!(!disks[2].is_system);
+    }
+
+    #[test]
+    fn linux_home_em_outro_disco_e_sistema() {
+        let json = r#"{"blockdevices":[
+          {"name":"sda","path":"/dev/sda","size":1000,"type":"disk","children":[{"name":"sda1","path":"/dev/sda1","size":900,"type":"part","mountpoints":["/"]}]},
+          {"name":"sdb","path":"/dev/sdb","size":1000,"type":"disk","children":[{"name":"sdb1","path":"/dev/sdb1","size":900,"type":"part","mountpoints":["/home"]}]}]}"#;
+        let disks = parse_lsblk(json, "/dev/sda1", "ext4").unwrap();
+        assert!(disks[0].is_system && disks[1].is_system);
+    }
+
+    #[test]
+    fn linux_raiz_em_zfs_protege_os_membros_do_pool() {
+        let json = r#"{"blockdevices":[
+          {"name":"nvme0n1","path":"/dev/nvme0n1","size":1000,"type":"disk",
+           "children":[{"name":"nvme0n1p1","path":"/dev/nvme0n1p1","size":100,"type":"part","fstype":"vfat","mountpoints":[null]},
+                       {"name":"nvme0n1p2","path":"/dev/nvme0n1p2","size":900,"type":"part","fstype":"zfs_member","mountpoints":[null]}]},
+          {"name":"sdb","path":"/dev/sdb","size":1000,"type":"disk","rm":true,
+           "children":[{"name":"sdb1","path":"/dev/sdb1","size":900,"type":"part","fstype":"vfat","mountpoints":[null]}]}]}"#;
+        let disks = parse_lsblk(json, "rpool/ROOT/ubuntu", "zfs").unwrap();
+        assert!(disks[0].is_system, "membro do pool ZFS da raiz");
+        assert!(!disks[1].is_system);
+        // Sem raiz em ZFS, um membro de pool qualquer não é sistema.
+        assert!(!parse_lsblk(json, "overlay", "overlay").unwrap()[0].is_system);
     }
 
     // ── macOS ────────────────────────────────────────────────────────────

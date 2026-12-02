@@ -9,6 +9,9 @@
 //! reduzindo a superfície exposta a dispositivos de bloco. Por ser quem tem
 //! o privilégio, o helper REFAZ todas as validações de segurança (disco do
 //! sistema, capacidade, origem × destino) antes de tocar em qualquer disco.
+//! Como root, ele só lê e grava DISPOSITIVOS da própria enumeração; arquivos
+//! de imagem são acessados com a identidade de quem chamou o pkexec (ver
+//! `cloneforge_core::privileged`).
 //!
 //! Código de saída: 0 = sucesso · 1 = job falhou · 2 = uso incorreto.
 
@@ -18,8 +21,10 @@ use std::sync::Arc;
 
 use cloneforge_core::clone::{plan_clone, run_clone, CloneRequest};
 use cloneforge_core::image::{
-    plan_create, plan_restore, run_create, run_restore, ImageRequest, RestoreRequest,
+    plan_create, plan_restore_as, run_create, run_restore, ImageRequest, RestoreRequest,
 };
+use cloneforge_core::io::FileAccess;
+use cloneforge_core::privileged;
 use cloneforge_core::progress::CloneProgress;
 
 fn emit_line(v: &serde_json::Value) {
@@ -31,22 +36,6 @@ fn emit_line(v: &serde_json::Value) {
 fn emit_progress(p: &CloneProgress) {
     emit_line(&serde_json::json!({"type": "progress", "payload": p}));
 }
-
-/// O arquivo de imagem criado como root passa a pertencer a quem pediu a
-/// elevação (o pkexec exporta o uid em PKEXEC_UID) — senão o usuário não
-/// conseguiria mover/apagar o próprio backup.
-#[cfg(unix)]
-fn give_to_invoker(path: &str) {
-    let uid = std::env::var("PKEXEC_UID").ok().and_then(|s| s.parse::<u32>().ok());
-    if let Some(uid) = uid {
-        if let Err(e) = std::os::unix::fs::chown(path, Some(uid), None) {
-            eprintln!("aviso: não foi possível ajustar o dono de {path}: {e}");
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn give_to_invoker(_path: &str) {}
 
 fn to_json<T: serde::Serialize>(v: T) -> Result<serde_json::Value, String> {
     serde_json::to_value(v).map_err(|e| e.to_string())
@@ -65,26 +54,42 @@ where
 async fn run_job(job: serde_json::Value, cancel: Arc<AtomicBool>) -> Result<serde_json::Value, String> {
     let kind = job["job"].as_str().unwrap_or_default().to_string();
     let request = job["request"].clone();
+    // Como root (pkexec), nada do job é confiável: só dispositivos da
+    // enumeração, e arquivos com a identidade de quem chamou.
+    let privileged = privileged::is_privileged();
+    let files = if privileged {
+        privileged::caller_access()?
+    } else {
+        FileAccess::Direct
+    };
 
     match kind.as_str() {
         "clone" => {
             let req: CloneRequest =
                 serde_json::from_value(request).map_err(|e| format!("job clone inválido: {e}"))?;
             let plan = plan_clone(&req).await?;
+            if privileged {
+                privileged::check_clone(&plan)?;
+            }
             to_json(blocking(move || run_clone(&plan, &cancel, &emit_progress)).await?)
         }
         "create_image" => {
             let req: ImageRequest = serde_json::from_value(request)
                 .map_err(|e| format!("job create_image inválido: {e}"))?;
-            let plan = plan_create(&req, None).await?;
-            let out = blocking(move || run_create(&plan, &cancel, &emit_progress)).await?;
-            give_to_invoker(&out.output);
-            to_json(out)
+            let mut plan = plan_create(&req, None).await?;
+            if privileged {
+                privileged::check_create(&plan)?;
+            }
+            plan.files = files;
+            to_json(blocking(move || run_create(&plan, &cancel, &emit_progress)).await?)
         }
         "restore" => {
             let req: RestoreRequest =
                 serde_json::from_value(request).map_err(|e| format!("job restore inválido: {e}"))?;
-            let plan = plan_restore(&req).await?;
+            let plan = plan_restore_as(&req, files).await?;
+            if privileged {
+                privileged::check_restore(&plan)?;
+            }
             to_json(blocking(move || run_restore(&plan, &cancel, &emit_progress)).await?)
         }
         other => Err(format!("job desconhecido: `{other}`")),

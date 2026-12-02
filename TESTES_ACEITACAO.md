@@ -8,6 +8,11 @@ Cada teste registra: resultado esperado, critério de aprovação e evidência (
 > marcados ↻ foram aprovados com o instalador v2 (`0b9e375`) e precisam ser repetidos com o próximo
 > instalador, porque tocam em código que mudou (enumeração, manifesto de permissões, empacotamento).
 > Nenhum teste com hardware real (seções 3 a 6) foi executado nesta revisão.
+>
+> **Revisão de 2026-12-02.** Itens trazidos do PR paralelo (#1): helper root restrito a dispositivos
+> e arquivos abertos com a identidade de quem chamou o `pkexec`; detecção de mídia live, ZFS e
+> `/home` no Linux; modal de confirmação próprio; release em rascunho com SHA256SUMS. Novos itens:
+> 5.10–5.13 e 8.6–8.7.
 
 ---
 
@@ -121,7 +126,11 @@ Pré-requisito: 2 pendrives/SSDs USB (origem ≤ destino), nenhum deles do siste
 | 5.6 | Raiz em LVM/LUKS | Disco físico da raiz marcado "DISCO DO SISTEMA" (antes não era) | ☐ (parser: ☑ teste `linux_parse_e_disco_do_sistema`) |
 | 5.7 | Destino com partição montada | Partições desmontadas antes da gravação (log "destino: umount …"); se ocupada, erro claro | ☐ |
 | 5.8 | Cancelar durante a clonagem | Helper (root) para; histórico registra "cancelado" | ☐ (protocolo: ☑ 0.10) |
-| 5.9 | Imagem criada via helper | Arquivo pertence ao usuário, não ao root | ☐ |
+| 5.9 | Imagem criada via helper | Arquivo pertence ao usuário (não ao root), com permissão `0600` | ☐ (CI como root: ☑ teste `como_root_arquivos_…`) |
+| 5.10 | Job do helper com arquivo comum como origem/destino (`pkexec cloneforge-helper run` direto, ex.: `/etc/shadow` → `/tmp/x`) | Recusa com "BLOQUEADO: como root, o helper só lê e grava discos…"; nada criado | ☐ (CI como root: ☑) |
+| 5.11 | Restaurar imagem guardada em pasta que só root lê | "acesso negado" — o helper abre a imagem como o usuário | ☐ (CI como root: ☑) |
+| 5.12 | Boot por pendrive live (Ubuntu/Debian) | O pendrive de boot (`/cdrom`, `/run/live/medium`) aparece como DISCO DO SISTEMA | ☐ (parser: ☑) |
+| 5.13 | Raiz em ZFS | Discos membros do pool aparecem como DISCO DO SISTEMA | ☐ (parser: ☑) |
 
 ## 6. macOS (Intel e Apple Silicon)
 
@@ -153,9 +162,11 @@ Pré-requisito: 2 pendrives/SSDs USB (origem ≤ destino), nenhum deles do siste
 |---|-------|----------|--------|
 | 8.1 | Botão **Cancelar** durante clonagem/imagem/restore | Operação para em segundos; painel mostra "Cancelado"; histórico "⏹ cancelado" | ☐ (motor: ☑ 0.10; UI simulada: ☑ 0.12) |
 | 8.2 | Fechar a janela com operação em andamento | Janela não fecha; aviso pede para cancelar antes | ☐ |
-| 8.3 | Diálogos de confirmação | Diálogo nativo com origem, destino, tamanho e aviso de apagamento | ☐ |
+| 8.3 | Confirmação de clonagem/restauração | Modal com origem, destino, partições e aviso; Enter e Esc **não** confirmam; botão de confirmar só habilita após marcar a caixa de ciência | ☐ (UI simulada: ☑) |
 | 8.4 | "Procurar…" na aba ② | Diálogo "Salvar como"; caminho relativo digitado vai para Documentos; arquivo existente pede confirmação | ☐ |
 | 8.5 | Imagem do catálogo apagada do disco | Entrada aparece como "arquivo não encontrado" com botão "Remover do catálogo" | ☐ (UI simulada: ☑) |
+| 8.6 | Plugar um pendrive com o app aberto e voltar para a janela | Lista de discos se atualiza sozinha (sem "Reescanear") | ☐ |
+| 8.7 | Release: tag `vX.Y.Z` | Release criado como RASCUNHO com `SHA256SUMS.txt`; tag diferente da versão dos manifestos faz o workflow falhar | ☐ |
 
 ---
 

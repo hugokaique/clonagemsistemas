@@ -177,13 +177,7 @@ export function installDevMock() {
           ]);
         case "restore_image":
           return simulate(args.req.verify ? ["restoring", "flushing", "verifying"] : ["restoring", "flushing"], 12.4 * GB, `restore OK (verificado por releitura do destino) — BLAKE3 ${HASH}`);
-        // plugin de diálogos: sempre "confirma" (devolve o rótulo do botão OK)
-        // e devolve caminhos fixos
-        case "plugin:dialog|message": {
-          const b = args.buttons;
-          if (b && typeof b === "object") return b.OkCancelCustom?.[0] ?? b.OkCustom ?? b.YesNoCancelCustom?.[0] ?? "Ok";
-          return b === "YesNo" || b === "YesNoCancel" ? "Yes" : "Ok";
-        }
+        // plugin de diálogos (abrir/salvar): devolve caminhos fixos
         case "plugin:dialog|save":
           return "D:\\backups\\nova-imagem.cfimg";
         case "plugin:dialog|open":

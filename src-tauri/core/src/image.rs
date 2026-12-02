@@ -40,7 +40,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use crate::clone::{check_sector, verify_target};
-use crate::io::{self, align_up, read_full, PathKind};
+use crate::io::{self, align_up, read_full, FileAccess, PathKind};
 use crate::prepare::{KeepAwake, TargetGuard};
 use crate::progress::{announce, check_cancel, OnProgress, Tracker};
 use crate::safety::{self, ResolvedSource, ResolvedTarget};
@@ -138,8 +138,8 @@ struct OpenImage {
     file_len: u64,
 }
 
-fn open_image(path: &str) -> Result<OpenImage, String> {
-    let mut file = std::fs::File::open(path).map_err(|e| io::open_error("imagem", path, &e))?;
+fn open_image(path: &str, files: FileAccess) -> Result<OpenImage, String> {
+    let mut file = files.open_read("imagem", path)?;
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
     if file_len < (HEADER_SIZE + FOOTER_SIZE) as u64 {
         return Err("arquivo pequeno demais para ser .cfimg".into());
@@ -180,7 +180,7 @@ pub struct ImageHeaderInfo {
 }
 
 pub fn read_image_header(path: &str) -> Result<ImageHeaderInfo, String> {
-    let img = open_image(path)?;
+    let img = open_image(path, FileAccess::Direct)?;
     Ok(ImageHeaderInfo {
         valid: true,
         mode: img.header.mode,
@@ -238,6 +238,9 @@ pub struct ImagePlan {
     pub smart: bool,
     pub fs: Option<String>,
     pub live: bool,
+    /// Identidade usada para criar/renomear o arquivo de saída. Nunca vem da
+    /// requisição: só o helper privilegiado a troca (ver `privileged.rs`).
+    pub files: FileAccess,
 }
 
 /// Restauração já validada. `header = None` → imagem `.dmg` (macOS/asr).
@@ -247,6 +250,8 @@ pub struct RestorePlan {
     pub header: Option<ImageHeader>,
     pub target: ResolvedTarget,
     pub verify: bool,
+    /// Identidade usada para abrir o arquivo de imagem.
+    pub files: FileAccess,
 }
 
 /// Resultado da criação (campos em snake_case: protocolo do helper).
@@ -337,6 +342,7 @@ pub fn plan_create_with(
         smart: req.smart,
         fs,
         live: req.smart && req.live.unwrap_or(false),
+        files: FileAccess::Direct,
     })
 }
 
@@ -430,9 +436,10 @@ fn unix_now() -> u64 {
 
 /// Pipeline read → BLAKE3 → zstd → arquivo. Devolve (bytes lógicos, hash,
 /// tamanho do arquivo). O header é regravado ao final com o tamanho REAL.
+/// `out_f` já vem aberto (e com a identidade certa) por quem chama.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_image(
-    path: &str,
+    out_f: std::fs::File,
     mut header: ImageHeader,
     reader: &mut dyn Read,
     expected: Option<u64>,
@@ -440,7 +447,6 @@ pub(crate) fn write_image(
     cancel: &AtomicBool,
     on_progress: OnProgress,
 ) -> Result<(u64, blake3::Hash, u64), String> {
-    let out_f = std::fs::File::create(path).map_err(|e| io::open_error("saída", path, &e))?;
     let mut w = BufWriter::with_capacity(1024 * 1024, out_f);
     w.write_all(&header.to_bytes()).map_err(|e| format!("header: {e}"))?;
 
@@ -544,10 +550,13 @@ pub fn run_create(
         label: plan.source.label.clone(),
     };
 
+    // Criar, promover e descartar o arquivo usam `plan.files`: no helper
+    // privilegiado, a identidade de quem chamou o pkexec — nunca root.
     let part = format!("{}.part", plan.output);
+    let out_f = plan.files.create_private("saída", &part)?;
     let progress_total = source.expected.unwrap_or(plan.source.size);
     let written = write_image(
-        &part,
+        out_f,
         header,
         source.reader.as_mut(),
         source.expected,
@@ -559,9 +568,8 @@ pub fn run_create(
 
     match written {
         Ok((logical, hash, image_size)) => {
-            std::fs::rename(&part, &plan.output).map_err(|e| {
-                let _ = std::fs::remove_file(&part);
-                format!("finalizar `{}`: {e}", plan.output)
+            plan.files.rename(&part, &plan.output).inspect_err(|_| {
+                plan.files.remove(&part);
             })?;
             Ok(ImageOutcome {
                 logical,
@@ -572,7 +580,7 @@ pub fn run_create(
             })
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&part);
+            plan.files.remove(&part);
             Err(e)
         }
     }
@@ -581,13 +589,20 @@ pub fn run_create(
 // ────────────────────────── Restaurar imagem ───────────────────────────
 
 pub async fn plan_restore(req: &RestoreRequest) -> Result<RestorePlan, String> {
+    plan_restore_as(req, FileAccess::Direct).await
+}
+
+/// Como `plan_restore`, mas lendo a imagem com a identidade `files` (o
+/// helper privilegiado nunca lê o arquivo de imagem como root).
+pub async fn plan_restore_as(req: &RestoreRequest, files: FileAccess) -> Result<RestorePlan, String> {
     let disks = safety::enumerate_for(&[&req.target]).await?;
-    plan_restore_with(req, &disks)
+    plan_restore_with(req, &disks, files)
 }
 
 pub fn plan_restore_with(
     req: &RestoreRequest,
     disks: &[crate::disk::DiskInfo],
+    files: FileAccess,
 ) -> Result<RestorePlan, String> {
     if req.image.trim().is_empty() {
         return Err("selecione a imagem a restaurar".into());
@@ -608,7 +623,7 @@ pub fn plan_restore_with(
         }
         None
     } else {
-        Some(open_image(&image)?.header)
+        Some(open_image(&image, files)?.header)
     };
 
     let target = safety::resolve_target(&req.target, disks)?;
@@ -628,7 +643,7 @@ pub fn plan_restore_with(
         }
     }
 
-    Ok(RestorePlan { image, header, target, verify: req.verify })
+    Ok(RestorePlan { image, header, target, verify: req.verify, files })
 }
 
 fn check_capacity(header: &ImageHeader, target: &ResolvedTarget) -> Result<(), String> {
@@ -657,7 +672,7 @@ pub fn run_restore(
     }
 
     // Reabre a imagem aqui (quem executa pode ser o helper) e revalida.
-    let img = open_image(&plan.image)?;
+    let img = open_image(&plan.image, plan.files)?;
     let header = img.header.clone();
     let block = io::DEFAULT_BLOCK;
     check_sector(&plan.target, block)?;
@@ -883,7 +898,7 @@ mod tests {
 
     fn restore(dir: &TempDir, image: &str, out: &str, verify: bool) -> Result<RestoreOutcome, String> {
         let req = RestoreRequest { image: dir.path(image), target: dir.path(out), verify };
-        let plan = plan_restore_with(&req, &[])?;
+        let plan = plan_restore_with(&req, &[], FileAccess::Direct)?;
         run_restore(&plan, &never(), &no_progress)
     }
 
@@ -1063,7 +1078,7 @@ mod tests {
             label: "teste".into(),
         };
         let (done, hash, _) = write_image(
-            &dir.path("smart.cfimg"),
+            std::fs::File::create(dir.path("smart.cfimg")).unwrap(),
             header,
             &mut reader,
             Some(total),
@@ -1119,7 +1134,8 @@ mod tests {
             created_unix: 0,
             label: String::new(),
         };
-        let e = write_image(&dir.path("x.part"), header, &mut short, Some(5000), 5000, &never(), &no_progress)
+        let out = std::fs::File::create(dir.path("x.part")).unwrap();
+        let e = write_image(out, header, &mut short, Some(5000), 5000, &never(), &no_progress)
             .unwrap_err();
         assert!(e.contains("terminou antes"), "{e}");
     }
@@ -1165,17 +1181,17 @@ mod tests {
         };
         let small = crate::safety::tests::disk(id, path, 1024 * 1024, false);
         let req = RestoreRequest { image: dir.path("a.cfimg"), target: path.into(), verify: true };
-        let err = plan_restore_with(&req, &[small]).unwrap_err();
+        let err = plan_restore_with(&req, &[small], FileAccess::Direct).unwrap_err();
         assert!(err.contains("menor que o conteúdo da imagem"), "{err}");
 
         // Disco do sistema e disco não enumerado continuam bloqueados no restore.
         let sys = crate::safety::tests::disk(id, path, 1 << 40, true);
-        assert_eq!(plan_restore_with(&req, &[sys]).unwrap_err(), safety::BLOCKED_SYSTEM);
-        assert!(plan_restore_with(&req, &[]).is_err());
+        assert_eq!(plan_restore_with(&req, &[sys], FileAccess::Direct).unwrap_err(), safety::BLOCKED_SYSTEM);
+        assert!(plan_restore_with(&req, &[], FileAccess::Direct).is_err());
 
         // Com capacidade suficiente a validação passa (nada é gravado aqui).
         let big = crate::safety::tests::disk(id, path, 1 << 40, false);
-        let plan = plan_restore_with(&req, &[big]).unwrap();
+        let plan = plan_restore_with(&req, &[big], FileAccess::Direct).unwrap();
         assert_eq!(plan.target.kind, PathKind::Device);
         assert_eq!(plan.header.unwrap().source_size, data.len() as u64);
     }

@@ -118,6 +118,11 @@ fn permission_hint() -> &'static str {
 
 pub fn open_error(what: &str, path: &str, e: &io::Error) -> String {
     match e.kind() {
+        // Arquivos de imagem: o problema é a permissão do arquivo/pasta, não
+        // a falta de privilégio de administrador.
+        io::ErrorKind::PermissionDenied if path_kind(path) == PathKind::File => {
+            format!("abrir {what} `{path}`: acesso negado — sem permissão para esse arquivo ou pasta")
+        }
         io::ErrorKind::PermissionDenied => {
             format!("abrir {what} `{path}`: acesso negado — {}", permission_hint())
         }
@@ -142,22 +147,92 @@ pub fn open_target(path: &str, kind: PathKind) -> Result<File, String> {
             .open(path)
             .map_err(|e| open_error("destino", path, &e)),
         PathKind::File => {
-            let f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path)
-                .map_err(|e| open_error("destino", path, &e))?;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let f = opts.open(path).map_err(|e| open_error("destino", path, &e))?;
             let is_regular = f.metadata().map(|m| m.is_file()).unwrap_or(false);
             if !is_regular {
                 return Err(format!(
                     "destino `{path}` não é um arquivo regular — operação recusada por segurança"
                 ));
             }
+            restrict_to_owner(&f);
             f.set_len(0)
                 .map_err(|e| format!("truncar destino `{path}`: {e}"))?;
             Ok(f)
         }
+    }
+}
+
+/// Unix: deixa o arquivo legível só pelo dono. Uma imagem (ou um clone em
+/// arquivo) contém o disco inteiro — inclusive arquivos que outros usuários
+/// da máquina não podem ler, como `/etc/shadow`. (`mode` na criação não
+/// alcança um arquivo que já existia.)
+fn restrict_to_owner(_f: &File) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = _f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+/// Cria (ou trunca) um arquivo de saída legível só pelo dono.
+pub fn create_private_file(path: &str) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts.open(path)?;
+    restrict_to_owner(&f);
+    Ok(f)
+}
+
+/// Com que identidade os ARQUIVOS de imagem são acessados (dispositivos não
+/// passam por aqui). Ver `privileged.rs`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FileAccess {
+    /// Identidade do próprio processo.
+    #[default]
+    Direct,
+    /// Helper rodando como root: abrir, criar, renomear e apagar com a
+    /// identidade (uid) de quem chamou o `pkexec`.
+    AsUser(u32),
+}
+
+impl FileAccess {
+    fn with<T>(self, f: impl FnOnce() -> T) -> Result<T, String> {
+        match self {
+            FileAccess::Direct => Ok(f()),
+            FileAccess::AsUser(uid) => crate::privileged::as_user(uid, f),
+        }
+    }
+
+    pub fn open_read(self, what: &str, path: &str) -> Result<File, String> {
+        self.with(|| File::open(path))?
+            .map_err(|e| open_error(what, path, &e))
+    }
+
+    pub fn create_private(self, what: &str, path: &str) -> Result<File, String> {
+        self.with(|| create_private_file(path))?
+            .map_err(|e| open_error(what, path, &e))
+    }
+
+    pub fn rename(self, from: &str, to: &str) -> Result<(), String> {
+        self.with(|| std::fs::rename(from, to))?
+            .map_err(|e| format!("finalizar `{to}`: {e}"))
+    }
+
+    /// Melhor esforço (limpeza de arquivo parcial).
+    pub fn remove(self, path: &str) {
+        let _ = self.with(|| std::fs::remove_file(path));
     }
 }
 

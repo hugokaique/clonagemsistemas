@@ -1,0 +1,40 @@
+# Dependabot: atualizações semanais de dependências.
+# Atualizações menores e de correção são agrupadas por ecossistema, para que
+# cheguem como um único pull request por ecossistema. Atualizações de versão
+# maior chegam em PRs próprios (podem exigir ajuste de código).
+version: 2
+updates:
+  # Rust: workspace inteiro (app Tauri, cloneforge-core e helper) — um
+  # único Cargo.lock na raiz do workspace.
+  - package-ecosystem: "cargo"
+    directory: "/src-tauri"
+    schedule:
+      interval: "weekly"
+    groups:
+      cargo-minor-e-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Interface (React + Vite + Tailwind)
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      npm-minor-e-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Ações dos workflows do GitHub Actions (inclui as atualizações de versão
+  # maior exigidas quando o GitHub descontinua um runtime do Node)
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      github-actions-minor-e-patch:
+        update-types:
+          - "minor"
+          - "patch"

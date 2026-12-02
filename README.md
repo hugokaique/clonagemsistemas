@@ -29,13 +29,14 @@ Alternativa moderna ao balenaEtcher, Rescuezilla e Macrium Reflect: clone discos
 ## Funcionalidades
 
 - **Enumeração de discos** — discos físicos e partições com modelo, tamanho, barramento (NVMe/SATA/USB), filesystem, volumes em uso e flags de removível/somente-leitura.
-- **Proteção anti-desastre (fail-closed)** — o disco do sistema nunca é aceito como destino, em nenhuma grafia de caminho (`\\.\physicaldrive0`, `//./…`, symlinks, partições). O destino precisa ser um disco físico presente na enumeração; se a enumeração falhar, a operação é abortada. A validação roda no backend e de novo no helper privilegiado.
+- **Proteção anti-desastre (fail-closed)** — o disco do sistema nunca é aceito como destino, em nenhuma grafia de caminho (`\\.\physicaldrive0`, `//./…`, symlinks, partições). O destino precisa ser um disco físico presente na enumeração; se a enumeração falhar, a operação é abortada. No Linux, a mídia de boot de um sistema live, o `/home`, o swap e os discos de um pool ZFS de raiz também contam como sistema. A validação roda no backend e de novo no helper privilegiado, que como root só lê e grava discos e abre os arquivos de imagem com a identidade de quem o chamou.
 - **Clonagem raw (bit a bit)** — disco → disco, em blocos de 8 MiB, com os volumes do destino travados/desmontados antes da gravação. No Windows a suspensão automática fica bloqueada enquanto a operação roda.
 - **Imagens `.cfimg`** — compressão **Zstandard** multi-thread com checksum de frame e hash **BLAKE3** do conteúdo gravado no container. Gravação atômica (`.part` → nome final): falha ou cancelamento não deixa imagem truncada.
 - **Smart Copy** — copia só os blocos alocados de uma partição: bitmap NTFS/ReFS no Windows, `partclone` no Linux, `hdiutil` (`.dmg`) no macOS.
 - **Live Copy (Windows)** — snapshot **VSS** para gerar imagem consistente de um volume em uso, inclusive o do sistema.
 - **Verificação de ponta a ponta** — a integridade da imagem é sempre conferida no restore; com "verificar", o destino é **relido** e comparado ao hash (pega erro de gravação na mídia).
 - **Progresso e cancelamento** — porcentagem, velocidade, ETA e log da operação em tempo real; botão **Cancelar** em qualquer fase; uma operação por vez; fechar a janela é bloqueado enquanto algo está gravando.
+- **Confirmação à prova de engano** — antes de apagar um disco, um modal mostra origem, destino e partições; só confirma depois de marcar a caixa de ciência, e Enter não confirma.
 - **Histórico e auditoria local** — cada operação (clonagem, imagem, restauração) com início, duração, hash e resultado (`ok`, `erro`, `cancelado`, `interrompido`) em **SQLite** (modo WAL).
 - **Multiplataforma nativo** — Windows, Linux e macOS (Universal Binary: Intel `x86_64` + Apple Silicon `arm64` em um único `.dmg`).
 
@@ -179,8 +180,15 @@ O app grava `cloneforge.log` no diretório de dados (`%APPDATA%\com.cloneforge.a
 
 ### CI/CD
 
-- **CI** (`ci.yml`): em todo push/PR — motor + helper em **Linux, macOS e Windows** (clippy `-D warnings`, testes unitários, E2E headless); app Tauri completo nos três SOs; e um job que gera o `.deb` e confere que o helper e a policy do Polkit estão no pacote.
-- **Release** (`release.yml`): tag `v*` → build em matrix (Windows / Ubuntu 22.04 / macOS) e publicação direta dos 7 artefatos no GitHub Release. Repositório público = minutos de Actions ilimitados.
+- **CI** (`ci.yml`): em todo push/PR — motor + helper em **Linux, macOS e Windows** (clippy `-D warnings`, testes unitários, E2E headless, e no Linux o helper rodando como root); app Tauri completo nos três SOs; e um job que gera o `.deb` e confere que o helper e a policy do Polkit estão no pacote. Toda segunda-feira, uma auditoria de vulnerabilidades nas dependências (`cargo audit` e `npm audit`).
+- **Dependabot** (`.github/dependabot.yml`): PRs semanais de atualização para Rust, npm e GitHub Actions.
+- **Release** (`release.yml`): tag `v*` → confere a tag contra a versão dos manifestos, faz o build em matrix (Windows / Ubuntu 22.04 / macOS) e cria um **release em rascunho** com os artefatos e `SHA256SUMS.txt`. Revise e publique manualmente.
+
+### Como publicar uma versão
+
+1. Atualize a versão em `package.json`, `src-tauri/tauri.conf.json` e nos três `Cargo.toml` (`src-tauri`, `core`, `helper`), e mova as entradas de "Não lançado" do [`CHANGELOG.md`](CHANGELOG.md) para a nova versão.
+2. Crie e envie a tag: `git tag v0.2.0 && git push origin v0.2.0`.
+3. Confira o rascunho criado em *Releases* (arquivos e `SHA256SUMS.txt`) e publique.
 
 ### Assinatura do macOS
 
@@ -199,6 +207,12 @@ Validação automatizada (detalhes em [`TESTES_ACEITACAO.md`](TESTES_ACEITACAO.m
 - ✅ Testes negativos: imagem corrompida/truncada **detectada** mesmo sem "verificar"; disco do sistema recusado em qualquer grafia de caminho; cancelamento no meio da cópia
 
 Os testes com GUI e hardware real (pendrives, boot de clone, Smart Copy, VSS) seguem o roteiro no mesmo arquivo.
+
+---
+
+## Segurança
+
+Vulnerabilidades são relatadas de forma privada — ver [`SECURITY.md`](SECURITY.md). Histórico de mudanças em [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
 

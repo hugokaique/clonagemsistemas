@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ask, open, save } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 
 import type {
   AppInfo,
@@ -24,6 +24,8 @@ import {
   smartBlocker,
 } from "./format";
 import { DiskCard, HistoryTable, ProgressPanel } from "./components";
+import ConfirmDialog from "./ConfirmDialog";
+import type { ConfirmContent } from "./ConfirmDialog";
 
 const TABS: [Tab, string][] = [
   ["clone", "① Clonar disco"],
@@ -78,6 +80,22 @@ export default function App() {
 
   const os = info?.os ?? "";
   const busy = progress !== null && !isTerminal(progress.phase);
+  const busyRef = useRef(false);
+  busyRef.current = busy;
+
+  // Confirmação de operação destrutiva (modal próprio: Enter não confirma)
+  const [confirmContent, setConfirmContent] = useState<ConfirmContent | null>(null);
+  const confirmResolver = useRef<((ok: boolean) => void) | null>(null);
+  const confirmAction = (content: ConfirmContent) =>
+    new Promise<boolean>((resolve) => {
+      confirmResolver.current = resolve;
+      setConfirmContent(content);
+    });
+  const closeConfirm = (ok: boolean) => {
+    setConfirmContent(null);
+    confirmResolver.current?.(ok);
+    confirmResolver.current = null;
+  };
   const srcDisk = disks.find((d) => d.path === source);
   const dstDisk = disks.find((d) => d.path === target);
   const restoreDisk = disks.find((d) => d.path === restoreTarget);
@@ -122,6 +140,20 @@ export default function App() {
       unlistenProgress.then((f) => f());
       unlistenClose.then((f) => f());
     };
+  }, [refresh]);
+
+  // Ao voltar para a janela (ex.: depois de plugar um pendrive), a lista de
+  // discos é reescaneada — no máximo a cada 5 s e nunca durante uma operação.
+  const lastFocusRefresh = useRef(0);
+  useEffect(() => {
+    const onFocus = () => {
+      const now = Date.now();
+      if (busyRef.current || now - lastFocusRefresh.current < 5000) return;
+      lastFocusRefresh.current = now;
+      void refresh();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
   }, [refresh]);
 
   // Seleções de discos que sumiram depois de um reescaneamento são limpas.
@@ -182,7 +214,7 @@ export default function App() {
 
   const mountedNote = (d: DiskInfo) => {
     const mps = d.mounts.map((m) => m.mountPoint).filter((m) => !m.startsWith("["));
-    return mps.length ? `\nOs volumes em uso no destino (${mps.join(", ")}) serão desmontados.` : "";
+    return mps.length ? ` Os volumes em uso no destino (${mps.join(", ")}) serão desmontados.` : "";
   };
 
   const startClone = async () => {
@@ -190,12 +222,17 @@ export default function App() {
     if (!srcDisk || !dstDisk) return setError("Selecione origem e destino.");
     if (dstDisk.isSystem) return setError("O destino é o disco do sistema — operação bloqueada.");
     if (dstDisk.sizeBytes < srcDisk.sizeBytes) return setError("O destino é menor que a origem.");
-    const ok = await ask(
-      `Origem : ${srcDisk.model} (${srcDisk.path}) — ${fmtSize(srcDisk.sizeBytes)}\n` +
-        `Destino: ${dstDisk.model} (${dstDisk.path}) — ${fmtSize(dstDisk.sizeBytes)}\n\n` +
-        `TODOS os dados do destino serão APAGADOS.${mountedNote(dstDisk)}\n\nContinuar?`,
-      { title: "Confirmar clonagem", kind: "warning", okLabel: "Apagar destino e clonar", cancelLabel: "Cancelar" }
-    );
+    const ok = await confirmAction({
+      title: "Confirmar clonagem",
+      operation: `Copiar bit a bit ${fmtSize(srcDisk.sizeBytes)} para o disco de destino${verify ? ", com verificação" : ""}.`,
+      disks: [
+        { role: "Origem (somente leitura)", disk: srcDisk, destructive: false },
+        { role: "Destino — será APAGADO", disk: dstDisk, destructive: true },
+      ],
+      warning: `TODOS os dados do destino serão apagados.${mountedNote(dstDisk)}`,
+      ackLabel: `Entendo que tudo em ${dstDisk.model} (${dstDisk.path}) será apagado`,
+      confirmLabel: "Apagar destino e clonar",
+    });
     if (!ok) return;
     begin("preparing", srcDisk.sizeBytes);
     try {
@@ -246,11 +283,13 @@ export default function App() {
       const resolved = await invoke<OutputPath>("resolve_output", { path: output });
       output = resolved.path;
       if (resolved.exists) {
-        const overwrite = await ask(`O arquivo já existe:\n${output}\n\nSubstituir?`, {
+        const overwrite = await confirmAction({
           title: "Sobrescrever imagem",
-          kind: "warning",
-          okLabel: "Substituir",
-          cancelLabel: "Cancelar",
+          operation: "Já existe um arquivo no caminho de saída escolhido.",
+          details: [["Arquivo", output]],
+          warning: "O arquivo existente será substituído quando a nova imagem estiver completa.",
+          ackLabel: "Entendo que o arquivo atual será substituído",
+          confirmLabel: "Substituir",
         });
         if (!overwrite) return;
       }
@@ -299,13 +338,20 @@ export default function App() {
     if (restoreDisk.isSystem) return setError("O destino é o disco do sistema — operação bloqueada.");
     const partitionNote =
       imgInfo && (imgInfo.sourceKind === 2 || imgInfo.mode !== 0)
-        ? "\n\nATENÇÃO: esta imagem é de uma PARTIÇÃO. Ela será gravada no início do disco, sem tabela de partições."
+        ? " Esta imagem é de uma PARTIÇÃO: ela será gravada no início do disco, sem tabela de partições."
         : "";
-    const ok = await ask(
-      `Imagem : ${imgSel}\nDestino: ${restoreDisk.model} (${restoreDisk.path}) — ${fmtSize(restoreDisk.sizeBytes)}\n\n` +
-        `TODOS os dados do destino serão APAGADOS.${mountedNote(restoreDisk)}${partitionNote}\n\nContinuar?`,
-      { title: "Confirmar restauração", kind: "warning", okLabel: "Apagar destino e restaurar", cancelLabel: "Cancelar" }
-    );
+    const ok = await confirmAction({
+      title: "Confirmar restauração",
+      operation: `Gravar a imagem no disco de destino${restoreVerify ? " e reler o destino para verificar" : ""}.`,
+      details: [
+        ["Imagem", imgSel],
+        ...(imgInfo ? ([["Conteúdo", fmtSize(imgInfo.sourceSize)]] as [string, string][]) : []),
+      ],
+      disks: [{ role: "Destino — será APAGADO", disk: restoreDisk, destructive: true }],
+      warning: `TODOS os dados do destino serão apagados.${mountedNote(restoreDisk)}${partitionNote}`,
+      ackLabel: `Entendo que tudo em ${restoreDisk.model} (${restoreDisk.path}) será apagado`,
+      confirmLabel: "Apagar destino e restaurar",
+    });
     if (!ok) return;
     begin("preparing", imgInfo?.sourceSize ?? 0);
     try {
@@ -687,6 +733,9 @@ export default function App() {
           <p className="text-[11px] text-slate-600 font-mono break-all">log: {info.logPath}</p>
         )}
       </section>
+      {confirmContent && (
+        <ConfirmDialog content={confirmContent} onConfirm={() => closeConfirm(true)} onCancel={() => closeConfirm(false)} />
+      )}
     </main>
   );
 }
