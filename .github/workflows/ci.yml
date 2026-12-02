@@ -88,7 +88,8 @@ jobs:
           bin=$(cargo test -p cloneforge-core --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .target.name == "cloneforge_core") | .executable' \
             | head -1)
-          sudo "$bin" privileged --nocapture
+          # Uma thread: a troca de identidade vale para o processo inteiro.
+          sudo "$bin" privileged --nocapture --test-threads=1
 
           H=target/debug/cloneforge-helper
           uid=$(id -u)

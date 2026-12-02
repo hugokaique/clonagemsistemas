@@ -174,6 +174,16 @@ mod tests {
     use crate::image::{plan_create_with, plan_restore_with, ImageRequest, RestoreRequest};
     use crate::safety::tests::disk;
 
+    /// A troca de identidade vale para o processo INTEIRO. Como os testes
+    /// rodam em threads paralelas, os que trocam a identidade e os que
+    /// acessam arquivos como root não podem se sobrepor. (O helper real roda
+    /// um job por vez.)
+    static IDENTITY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn identity_lock() -> std::sync::MutexGuard<'static, ()> {
+        IDENTITY_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
         let pairs: Vec<(String, String)> =
             pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
@@ -197,6 +207,7 @@ mod tests {
 
     #[test]
     fn arquivos_comuns_sao_recusados_como_root() {
+        let _lock = identity_lock();
         let dir = TempDir::new("privileged");
         std::fs::write(dir.path("a.bin"), b"dados").unwrap();
         let (id, dev) = if cfg!(windows) {
@@ -248,6 +259,7 @@ mod tests {
     #[test]
     fn troca_de_identidade_que_falha_nao_executa_a_acao() {
         // Sem root não dá para trocar de identidade: tem de falhar FECHADO.
+        let _lock = identity_lock();
         if is_privileged() {
             return;
         }
@@ -266,6 +278,7 @@ mod tests {
     #[test]
     fn como_root_arquivos_sao_acessados_com_a_identidade_do_usuario() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let _lock = identity_lock();
         if !is_privileged() {
             eprintln!("ignorado: requer root (o CI roda com sudo)");
             return;

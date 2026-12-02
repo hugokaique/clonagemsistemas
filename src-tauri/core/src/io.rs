@@ -271,16 +271,21 @@ pub fn same_file(a: &str, b: &str) -> bool {
     let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) else {
         return false;
     };
-    if text_eq(&ca.to_string_lossy(), &cb.to_string_lossy()) {
-        return true;
+    text_eq(&ca.to_string_lossy(), &cb.to_string_lossy()) || same_inode(&ca, &cb)
+}
+
+/// Unix: hard links têm caminhos canônicos diferentes, mas o mesmo inode.
+#[cfg(unix)]
+fn same_inode(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+        _ => false,
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(&ca), std::fs::metadata(&cb)) {
-            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
-        }
-    }
+}
+
+#[cfg(not(unix))]
+fn same_inode(_a: &std::path::Path, _b: &std::path::Path) -> bool {
     false
 }
 
